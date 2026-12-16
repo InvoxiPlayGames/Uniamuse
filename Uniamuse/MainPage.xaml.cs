@@ -83,6 +83,13 @@ namespace Uniamuse
                 cardReader.CardAdded += cardReader_CardAdded;
                 cardReader.CardRemoved += cardReader_CardRemoved;
                 InfoBlock.Text += $"Scanning with \"{cardReader.Name}\"\n---\n";
+                // crap for Windows Phones which always have a fixed set of NFC chips
+                // (TODO how does the emulator handle it?)
+                if (Windows.Foundation.Metadata.ApiInformation.IsApiContractPresent("Windows.Phone.PhoneContract", 1))
+                {
+                    if (!cardReader.Name.Contains("PN547"))
+                        InfoBlock.Text += $"NOTICE: Your phone may not support reading most arcade cards.\n---\n";
+                }
             }
         }
 
@@ -110,11 +117,19 @@ namespace Uniamuse
         private string CardTypeToString(ScannedCard sc)
         {
             if (sc.Type == AmusementType.LegacyEAmuse)
-                return "AM.PASS / Legacy e-amuse";
+                return $"AM.PASS / Legacy e-amuse ({sc.NFCType})";
             else if (sc.Type == AmusementType.AmusementIC)
-                return "Amusement IC";
+                return $"Amusement IC ({sc.Vendor})";
             else if (sc.Type == AmusementType.MobileFeliCa)
                 return "Mobile FeliCa";
+            else if (sc.Type == AmusementType.OtherFeliCa)
+                return "Other FeliCa";
+            else if (sc.Type == AmusementType.LegacyAime)
+                return "Legacy Aime";
+            else if (sc.Type == AmusementType.LegacyBanapass)
+                return "Legacy Banapassport";
+            else if (sc.Type == AmusementType.LegacyNesica)
+                return "Legacy NESiCA";
             return $"{sc.Type} ({sc.NFCType})";
         }
 
@@ -130,29 +145,42 @@ namespace Uniamuse
                     if (sc != null)
                     {
                         string cardInfo = $"Type: {CardTypeToString(sc)}\n";
-                        cardInfo += $"Card ID: {BitConverter.ToString(sc.UniqueID).Replace("-", "")}\n";
+                        if (sc.Parsed == false)
+                            cardInfo += $"Likely not a valid arcade card.\n";
+                        if (sc.UniqueID != null) // MAYBE only show UID on card types where it's used (dont think aime uses it?)
+                            cardInfo += $"Card UID: {BitConverter.ToString(sc.UniqueID).Replace("-", "")}\n";
                         if (sc.eamuseID != null)
                             cardInfo += $"e-amusement ID: {sc.eamuseID}\n";
-                        if (sc.AccessCode != null)
+                        if (sc.AccessCode != null) // AICC
                             cardInfo += $"Access Code: {sc.AccessCode}\n";
+                        if (sc.AimeAccessCode != null) // Aime
+                            cardInfo += $"Access Code: {sc.AimeAccessCode}\n";
+                        if (sc.TaitoSerial != null)
+                            cardInfo += $"NESiCA Serial: {sc.TaitoSerial}" + sc.TaitoPreamble == null ? "\n" : $" ({sc.TaitoPreamble})\n";
+                        if (sc.Access0008 != null)
+                            cardInfo += $"Private Server Code: {sc.Access0008}\n";
                         if (sc.NFCType == CardName.FeliCa)
                         {
-                            cardInfo += "FeliCa: ";
-                            if (sc.PMm != null)
-                                cardInfo += $"PMm({BitConverter.ToString(sc.PMm).Replace("-","")}) ";
-                            if (sc.SystemCode != null)
-                                cardInfo += $"System({BitConverter.ToString(sc.SystemCode).Replace("-", "")}) ";
+                            cardInfo += "FeliCa Info: ";
+                            // for legibility only print PMm and System Code if it's not AICC
+                            if (sc.Type != AmusementType.AmusementIC)
+                            {
+                                if (sc.PMm != null)
+                                    cardInfo += $"PMm({BitConverter.ToString(sc.PMm).Replace("-", "")}) ";
+                                if (sc.SystemCode != null)
+                                    cardInfo += $"System({BitConverter.ToString(sc.SystemCode).Replace("-", "")}) ";
+                            }
                             if (sc.DFC != null)
                                 cardInfo += $"DFC({BitConverter.ToString(sc.DFC).Replace("-", "")}) ";
                             if (sc.ArbitraryData != null)
-                                cardInfo += $"Data({BitConverter.ToString(sc.ArbitraryData).Replace("-", "")}) ";
+                                cardInfo += $"ARB({BitConverter.ToString(sc.ArbitraryData).Replace("-", "")}) ";
                             cardInfo += "\n";
                         }
                         // bullshit to cut off trailing newline
                         if (cardInfo[cardInfo.Length - 1] == '\n')
                             cardInfo = cardInfo.Substring(0, cardInfo.Length - 1);
                         await ShowMessageThread(cardInfo);
-                        Debug.Write(cardInfo);
+                        Debug.WriteLine(cardInfo);
                     } else
                     {
                         Debug.WriteLine("ScannedCard was null");

@@ -10,6 +10,16 @@ using Windows.Devices.SmartCards;
 
 namespace Uniamuse
 {
+    public enum AmusementVendor
+    {
+        Unknown,
+        Konami,
+        Sega,
+        BandaiNamco,
+        Taito,
+        Andamiro
+    }
+
     public enum AmusementType
     {
         Unknown,
@@ -17,30 +27,47 @@ namespace Uniamuse
         OtherFeliCa,
         MobileFeliCa,
         LegacyEAmuse, // also AM.PASS?
+        LegacyAime,
+        LegacyBanapass,
+        LegacyNesica,
     }
 
     public class ScannedCard
     {
         public AmusementType Type;
+        public AmusementVendor Vendor;
 
         public CardName NFCType;
-        public byte[] UniqueID; // IDm for FeliCa
+        public byte[] UniqueID; // IDm for FeliCa, UID for everything else
+
+        public bool Parsed; // whether the card was parsed correctly
+
+        // e-amusement
         public string eamuseID; // calculated e-amusement ID
+
+        // NESiCA
+        public string TaitoPreamble;
+        public string TaitoSerial;
+
+        // AiMe
+        public AimeAccessCode AimeAccessCode;
 
         // -- NFC PC/SC BS --
         public byte[] ATR;
         // -- end NFC PC/SC BS --
 
-        // -- FeliCa unique stuff --
+        // -- FeliCa stuff --
         // returned from Polling request
         public byte[] PMm;
         public byte[] SystemCode;
-        // populated if S_PAD0 contains a valid access code
-        public AICCAccessCode AccessCode;
-        // returned from ID block
+        // returned from Lite/Lite-S ID block
         public byte[] DFC;
         public byte[] ArbitraryData;
-        // -- end FeliCa unique stuff --
+        // populated if Lite/Lite-S S_PAD0 contains a valid access code
+        public AICCAccessCode AccessCode; // AICC access code
+        // generated from IDm for Aime private servers
+        public AimeFeliCaCode Access0008;
+        // -- end FeliCa stuff --
     }
 
     public class ScanHandler
@@ -76,17 +103,73 @@ namespace Uniamuse
             {
                 // failed :/ fall back to generic PC/SC GetUid
                 Debug.WriteLine($"Exception reading FeliCa poll: {ex.Message}");
-                sc.UniqueID = await handler.GetUidAsync();
+                sc.UniqueID = await handler.GetUidAsync(); // if this exceptions then we can't do much else
+            }
+            
+            // eamuse games will accept a scan from every FeliCa card
+            try
+            {
+                sc.eamuseID = eamuseUtils.UIDtoEA(sc.UniqueID);
+            }
+            catch (Exception) { }
+            // sega private servers use an access code based off the IDm
+            try
+            {
+                sc.Access0008 = AimeFeliCaCode.FromIDm(sc.UniqueID);
+            }
+            catch (Exception) { }
+
+            // determine whether we should try to read the ID block (FeliCa Lite/Lite-S)
+            bool readIDblock = false;
+            if (sc.PMm != null)
+            {
+                if (sc.SystemCode != null) // if we have a system code of 88B4 it's Lite/Lite-S
+                    readIDblock = sc.SystemCode[0] == 0x88 && sc.SystemCode[1] == 0xB4;
+                else
+                    readIDblock = sc.PMm[1] == 0xF1 || sc.PMm[1] == 0xF0; // Lite or Lite-S
+                // may as well detect Mobile FeliCa here
+                if (sc.PMm[1] < 0x20)
+                    sc.Type = AmusementType.MobileFeliCa;
+            }
+            else if (sc.UniqueID[0] == 0x01 && sc.UniqueID[1] == 0x2E) // AICC prefix
+            {
+                readIDblock = true;
+            }
+            // read the ID block for Lite/Lite-S
+            if (readIDblock)
+            {
+                try
+                {
+                    // service 0, unencrypted read-only data block
+                    byte[] serviceList = new byte[2] { 0x0B, 0x00 };
+                    // block 0x82
+                    byte[] blockList = new byte[2] { 0x80, 0x82 };
+                    byte[] id_block = await handler.ReadAsync(1, serviceList, 1, blockList);
+                    // read the DFC and vendor arbitrary data from here
+                    sc.DFC = id_block.Skip(0x8).Take(0x2).ToArray();
+                    sc.ArbitraryData = id_block.Skip(0x8 + 0x2).Take(6).ToArray();
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"Exception reading the ID block: {ex.Message}");
+                }
             }
 
             // determine whether we should bother reading S_PAD0 for an access code
-            bool readSPAD0 = true; // default to always doing it if we don't have PMm
-            if (sc.PMm != null)
+            bool readSPAD0 = readIDblock; // default to always doing it if we were going to read the ID block
+            if (sc.DFC != null)
             {
-                readSPAD0 = sc.PMm[1] == 0xF1 || sc.PMm[1] == 0xF0; // FeliCa Lite or Lite-S
-                if (sc.PMm[1] < 0x20) // Mobile FeliCa
-                    sc.Type = AmusementType.MobileFeliCa;
+                // if we have the DFC then only bother reading S_PAD0 for AICC vendors
+                readSPAD0 = false;
+                if (sc.DFC[0] == 0x00)
+                {
+                    if (sc.DFC[1] == 0x78 || sc.DFC[1] == 0x68 || sc.DFC[1] == 0x2A || sc.DFC[1] == 0x3A || sc.DFC[1] == 0x79)
+                        readSPAD0 = true;
+                    // MAYBE read vendor from DFC?
+                    // TODO for nesica DFC read taito serial from ARB
+                }
             }
+            // read the S_PAD0 for Amusement IC
             if (readSPAD0)
             {
                 // try to read the S_PAD0
@@ -110,6 +193,15 @@ namespace Uniamuse
                     {
                         sc.AccessCode = AICCAccessCode.FromSPAD0(spad0_data);
                         sc.Type = AmusementType.AmusementIC; // if we have an access code it is definitely aic
+                        // get vendor from access code
+                        if (sc.AccessCode.CompanyCode == AICCVendor.Konami)
+                            sc.Vendor = AmusementVendor.Konami;
+                        else if (sc.AccessCode.CompanyCode == AICCVendor.SEGA || sc.AccessCode.CompanyCode == AICCVendor.SEGALimited)
+                            sc.Vendor = AmusementVendor.Sega;
+                        else if (sc.AccessCode.CompanyCode == AICCVendor.BandaiNamco)
+                            sc.Vendor = AmusementVendor.BandaiNamco;
+                        else if (sc.AccessCode.CompanyCode == AICCVendor.Taito)
+                            sc.Vendor = AmusementVendor.Taito;
                     } catch (Exception ex)
                     {
                         Debug.WriteLine($"Exception decrypting access code: {ex.Message}");
@@ -117,26 +209,7 @@ namespace Uniamuse
                 }
             }
 
-            // read the ID block
-            try
-            {
-                // service 0, unencrypted read-only data block
-                byte[] serviceList = new byte[2] { 0x0B, 0x00 };
-                // block 0x82
-                byte[] blockList = new byte[2] { 0x80, 0x82 };
-                byte[] id_block = await handler.ReadAsync(1, serviceList, 1, blockList);
-                // read the DFC and vendor arbitrary data from here
-                sc.DFC = id_block.Skip(0x8).Take(0x2).ToArray();
-                sc.ArbitraryData = id_block.Skip(0x8 + 0x2).Take(6).ToArray();
-            } catch(Exception ex)
-            {
-                Debug.WriteLine($"Exception reading the ID block: {ex.Message}");
-            }
-
-            try
-            {
-                sc.eamuseID = eamuseUtils.UIDtoEA(sc.UniqueID);
-            } catch (Exception) { }
+            sc.Parsed = true;
 
             return sc;
         }
@@ -144,14 +217,86 @@ namespace Uniamuse
         private async static Task<ScannedCard> HandleIso15693Card(IccDetection detect, Iso15693.AccessHandler handler)
         {
             ScannedCard sc = new ScannedCard();
-            sc.Type = AmusementType.LegacyEAmuse;
+            sc.Type = AmusementType.Unknown;
             sc.NFCType = detect.PcscCardName;
             sc.ATR = detect.Atr;
             sc.UniqueID = (await handler.GetUidAsync()).Reverse().ToArray(); // ISO15693 card IDs are reversed
+
+            // no way to verify between AM.PASS and eamuse, but unique ID is always E004
+            if (sc.UniqueID.Length == 8 && sc.UniqueID[0] == 0xE0 && sc.UniqueID[1] == 0x04)
+            {
+                sc.Type = AmusementType.LegacyEAmuse;
+                try
+                {
+                    sc.eamuseID = eamuseUtils.UIDtoEA(sc.UniqueID);
+                }
+                catch (Exception) { } // it is very unlikely an ISO15693 card would fail at this...
+                sc.Parsed = true;
+            }
+            return sc;
+        }
+
+        private async static Task<ScannedCard> HandleMifareClassic1KCard(IccDetection detect, MifareStandard.AccessHandler handler)
+        {
+            ScannedCard sc = new ScannedCard();
+            sc.Type = AmusementType.Unknown;
+            sc.NFCType = detect.PcscCardName;
+            sc.ATR = detect.Atr;
+            sc.UniqueID = await handler.GetUidAsync();
+
+            // try to read the card as an Aime
+            byte[] aimeKey = Encoding.ASCII.GetBytes("WCCFv2");
+            await handler.LoadKeyAsync(aimeKey);
             try
             {
-                sc.eamuseID = eamuseUtils.UIDtoEA(sc.UniqueID);
-            } catch (Exception) { } // it is very unlikely an ISO15693 card would fail at this...
+                byte[] magicBlock = await handler.ReadAsync(1, GeneralAuthenticate.GeneralAuthenticateKeyType.PicoTagPassKeyB);
+                byte[] accCodeBlock = await handler.ReadAsync(2, GeneralAuthenticate.GeneralAuthenticateKeyType.PicoTagPassKeyB);
+
+                // validate that it's actually an aime
+                byte[] magicBytes = Encoding.ASCII.GetBytes("SBSD");
+                if (!magicBlock.Take(4).SequenceEqual(magicBytes))
+                    throw new Exception("Invalid Aime magic bytes");
+
+                sc.Type = AmusementType.LegacyAime;
+                sc.Vendor = AmusementVendor.Sega;
+                // read out the access code
+                sc.AimeAccessCode = AimeAccessCode.FromBCD(accCodeBlock.Skip(6).Take(10).ToArray());
+                sc.Parsed = true;
+            } catch (Exception)
+            {
+
+            }
+
+            // TODO handle banapass
+
+            return sc;
+        }
+
+        private async static Task<ScannedCard> HandleMifareUltralightCard(IccDetection detect, MifareUltralight.AccessHandler handler)
+        {
+            ScannedCard sc = new ScannedCard();
+            sc.Type = AmusementType.Unknown;
+            sc.NFCType = detect.PcscCardName;
+            sc.ATR = detect.Atr;
+            sc.UniqueID = await handler.GetUidAsync();
+            
+            // TODO read first sector for other shit (OTP etc)
+            byte[] sectorTwo = await handler.ReadAsync(4);
+            byte[] sectorThree = await handler.ReadAsync(8);
+            byte[] allSectors = sectorTwo.Concat(sectorThree).ToArray();
+
+            // Taito card readers verify the start of the serial is 7020 so we also do
+            byte[] codePrefix = Encoding.ASCII.GetBytes("7020");
+            if (allSectors.Skip(4).Take(4).SequenceEqual(codePrefix))
+            {
+                sc.TaitoPreamble = Encoding.ASCII.GetString(allSectors.Take(4).ToArray());
+                sc.TaitoSerial = Encoding.ASCII.GetString(allSectors.Skip(4).Take(16).ToArray());
+                // TODO verify the serial is the right format (also the preamble?)
+                sc.Type = AmusementType.LegacyNesica;
+                sc.Vendor = AmusementVendor.Taito;
+                sc.Parsed = true;
+            }
+
             return sc;
         }
 
@@ -161,7 +306,7 @@ namespace Uniamuse
             IccDetection detect = new IccDetection(card, conn);
             await detect.DetectCardTypeAync();
             if (detect.PcscDeviceClass != DeviceClass.StorageClass)
-                throw new Exception($"Device class was {detect.PcscDeviceClass}");
+                throw new Exception($"Device class was {detect.PcscDeviceClass}, {detect.PcscCardName}");
 
             if (detect.PcscCardName == CardName.FeliCa)
             {
@@ -177,6 +322,18 @@ namespace Uniamuse
                 var iso15693Access = new Iso15693.AccessHandler(conn);
                 return await HandleIso15693Card(detect, iso15693Access);
             }
+            else if (detect.PcscCardName == CardName.MifareStandard1K)
+            {
+                // legacy Aime or Banapass
+                var mifareAccess = new MifareStandard.AccessHandler(conn);
+                return await HandleMifareClassic1KCard(detect, mifareAccess);
+            }
+            else if (detect.PcscCardName == CardName.MifareUltralight) // TODO does UltralightEV1 work?
+            {
+                // legacy Nesica
+                var mifareAccess = new MifareUltralight.AccessHandler(conn);
+                return await HandleMifareUltralightCard(detect, mifareAccess);
+            }
             else
             {
                 // try our best to get *something*, it'll probably respond to GetUid
@@ -184,21 +341,12 @@ namespace Uniamuse
                 if (!apduRes.Succeeded)
                     throw new Exception($"{detect.PcscCardName} failed to respond a UID");
                 var uid = apduRes.ResponseData;
-                if (uid.Length != 8)
-                {
-                    Debug.WriteLine($"UID: {BitConverter.ToString(uid)}");
-                    Debug.WriteLine($"Device: {detect.PcscCardName}");
-                    return null;
-                }
                 ScannedCard sc = new ScannedCard();
                 sc.Type = AmusementType.Unknown;
                 sc.NFCType = detect.PcscCardName;
                 sc.UniqueID = uid;
-                try
-                {
-                    sc.eamuseID = eamuseUtils.UIDtoEA(uid);
-                } catch (Exception) { } // ignore any exception here, that function can just fail
                 sc.ATR = detect.Atr;
+                return sc;
             }
 
             return null;

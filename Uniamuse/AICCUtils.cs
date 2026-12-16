@@ -15,6 +15,7 @@ namespace Uniamuse
         Taito = 530,
     }
 
+    // https://sega.bsnk.me/allnet/access_codes/aicc/
     public class AICCAccessCode
     {
         public AICCVendor CompanyCode;
